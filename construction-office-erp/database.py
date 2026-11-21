@@ -154,7 +154,6 @@ def init_db():
                 "INSERT INTO accounts (name, account_type, opening_balance) VALUES (?, ?, ?)",
                 [
                     ("Office Petty Cash", "Cash", 0.0),
-                    ("Nabil Bank (Current A/C)", "Bank", 0.0),
-                    ("NIC Asia Bank", "Bank", 0.0),
+                    ("Agricultural Development Bank Limited (ADBL)", "Bank", 0.0),
                 ],
             )

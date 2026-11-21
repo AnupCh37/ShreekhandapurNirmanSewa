@@ -70,13 +70,12 @@ class ConstructionLedgerProApp(QMainWindow):
         self.tabs = QTabWidget()
         root_layout.addWidget(self.tabs)
 
-        self.tabs.addTab(self._build_purchase_payment_tab(), "1. Purchases & Bill-by-Bill Payments")
-        self.tabs.addTab(self._build_party_ledger_tab(), "2. Party Ledger & Item Rate Search")
-        self.tabs.addTab(self._build_cash_bank_tab(), "3. Cash & Bank Book")
+        self.tabs.addTab(self._build_purchase_payment_tab(), "1. Purchases && Bill-by-Bill Payments")
+        self.tabs.addTab(self._build_party_ledger_tab(), "2. Party Ledger && Item Rate Search")
+        self.tabs.addTab(self._build_cash_bank_tab(), "3. Cash && Bank Book")
         self.tabs.addTab(self._build_site_petty_cash_tab(), "4. Site Supervisor Petty Cash")
         self.tabs.addTab(self._build_mistri_tab(), "5. Mistri / Labor Measurement Ledger")
         self.tabs.addTab(self._build_audit_tab(), "6. Audit Log")
-
         self.refresh_all()
 
     # ==================================================================
@@ -569,7 +568,7 @@ class ConstructionLedgerProApp(QMainWindow):
         layout = QVBoxLayout(widget)
 
         top_hdr = QHBoxLayout()
-        top_hdr.addWidget(QLabel("All Parties Summary (Click any party to view statement):"))
+        top_hdr.addWidget(QLabel("All Parties Summary (Click any party to view statement, right-click to Edit/Merge/Delete):"))
         self.only_due_chk = QCheckBox("Show Only Parties With Balance Left to Pay")
         self.only_due_chk.stateChanged.connect(self.refresh_all)
         top_hdr.addStretch()
@@ -583,6 +582,8 @@ class ConstructionLedgerProApp(QMainWindow):
         self.parties_summary_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.parties_summary_table.setMaximumHeight(195)
         self.parties_summary_table.cellClicked.connect(self._on_party_summary_clicked)
+        self.parties_summary_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.parties_summary_table.customContextMenuRequested.connect(self._party_summary_context_menu)
         layout.addWidget(self.parties_summary_table)
 
         # Filter & Export Bar
@@ -635,6 +636,109 @@ class ConstructionLedgerProApp(QMainWindow):
         layout.addWidget(self.statement_table)
         return widget
 
+    def _on_party_summary_clicked(self, row: int, _col: int):
+        name = self.parties_summary_table.item(row, 0).text()
+        idx = self.ledger_party_combo.findText(name)
+        if idx >= 0:
+            self.ledger_party_combo.setCurrentIndex(idx)
+
+    def _party_summary_context_menu(self, pos):
+        row = self.parties_summary_table.rowAt(pos.y())
+        if row < 0:
+            return
+        party_name = self.parties_summary_table.item(row, 0).text()
+        with get_connection() as conn:
+            party = conn.execute("SELECT * FROM parties WHERE name = ?", (party_name,)).fetchone()
+        if not party:
+            return
+
+        menu = QMenu(self)
+        edit_act = QAction("Edit Party Name / Opening Balance", self)
+        merge_act = QAction("Merge Into Another Party (Fix Duplicate)", self)
+        del_act = QAction("Delete Unused Party", self)
+
+        edit_act.triggered.connect(lambda: self._edit_party(party["id"]))
+        merge_act.triggered.connect(lambda: self._merge_party(party["id"], party["name"]))
+        del_act.triggered.connect(lambda: self._delete_unused_party(party["id"], party["name"]))
+
+        menu.addAction(edit_act)
+        menu.addAction(merge_act)
+        menu.addAction(del_act)
+        menu.exec(self.parties_summary_table.viewport().mapToGlobal(pos))
+
+    def _edit_party(self, party_id: int):
+        with get_connection() as conn:
+            p = conn.execute("SELECT * FROM parties WHERE id = ?", (party_id,)).fetchone()
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Edit Party: {p['name']}")
+        f = QFormLayout(dlg)
+        name_in = QLineEdit(p["name"])
+        phone_in = QLineEdit(p["phone"] or "")
+        open_in = QDoubleSpinBox()
+        open_in.setRange(-100_000_000, 100_000_000)
+        open_in.setValue(float(p["opening_balance"]))
+        f.addRow("Party Name:", name_in)
+        f.addRow("Phone:", phone_in)
+        f.addRow("Opening Balance:", open_in)
+        btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        f.addRow(btns)
+        if dlg.exec() == QDialog.Accepted and name_in.text().strip():
+            with get_connection() as conn:
+                conn.execute(
+                    "UPDATE parties SET name = ?, phone = ?, opening_balance = ? WHERE id = ?",
+                    (name_in.text().strip(), phone_in.text().strip(), open_in.value(), party_id),
+                )
+                log_audit(conn, "EDIT", "parties", party_id, f"Updated party to {name_in.text().strip()}")
+            self.refresh_all()
+
+    def _delete_unused_party(self, party_id: int, party_name: str):
+        with get_connection() as conn:
+            b_cnt = conn.execute("SELECT COUNT(*) FROM purchase_bills WHERE party_id = ?", (party_id,)).fetchone()[0]
+            t_cnt = conn.execute("SELECT COUNT(*) FROM party_transactions WHERE party_id = ?", (party_id,)).fetchone()[0]
+            m_cnt = conn.execute("SELECT COUNT(*) FROM mistri_entries WHERE party_id = ?", (party_id,)).fetchone()[0]
+            if (b_cnt + t_cnt + m_cnt) > 0:
+                QMessageBox.warning(
+                    self,
+                    "Cannot Delete Party",
+                    f"'{party_name}' has {b_cnt} bills, {t_cnt} payments, and {m_cnt} mistri entries.\n"
+                    "Use 'Merge Into Another Party' instead so financial records are not lost.",
+                )
+                return
+            if QMessageBox.question(self, "Confirm Delete", f"Delete unused party '{party_name}'?") == QMessageBox.Yes:
+                conn.execute("DELETE FROM parties WHERE id = ?", (party_id,))
+                log_audit(conn, "DELETE", "parties", party_id, f"Deleted unused party: {party_name}")
+        self.refresh_all()
+
+    def _merge_party(self, source_id: int, source_name: str):
+        with get_connection() as conn:
+            others = conn.execute("SELECT id, name FROM parties WHERE id != ? ORDER BY name", (source_id,)).fetchall()
+        if not others:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Merge '{source_name}' Into...")
+        f = QFormLayout(dlg)
+        target_combo = QComboBox()
+        for o in others:
+            target_combo.addItem(o["name"], o["id"])
+        f.addRow("Move all bills & payments to:", target_combo)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        f.addRow(btns)
+        if dlg.exec() == QDialog.Accepted:
+            target_id = target_combo.currentData()
+            target_name = target_combo.currentText()
+            with get_connection() as conn:
+                src_open = conn.execute("SELECT opening_balance FROM parties WHERE id = ?", (source_id,)).fetchone()[0]
+                conn.execute("UPDATE purchase_bills SET party_id = ? WHERE party_id = ?", (target_id, source_id))
+                conn.execute("UPDATE party_transactions SET party_id = ? WHERE party_id = ?", (target_id, source_id))
+                conn.execute("UPDATE mistri_entries SET party_id = ? WHERE party_id = ?", (target_id, source_id))
+                conn.execute("UPDATE parties SET opening_balance = opening_balance + ? WHERE id = ?", (src_open, target_id))
+                conn.execute("DELETE FROM parties WHERE id = ?", (source_id,))
+                log_audit(conn, "MERGE", "parties", target_id, f"Merged '{source_name}' into '{target_name}'")
+            self.refresh_all() 
     def _on_party_summary_clicked(self, row: int, _col: int):
         name = self.parties_summary_table.item(row, 0).text()
         idx = self.ledger_party_combo.findText(name)
