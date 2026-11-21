@@ -51,6 +51,49 @@ def get_attachments(conn, owner_type: str, owner_id: int):
     ).fetchall()
 
 
+def count_attachments(conn, owner_type: str, owner_id: int) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM attachments WHERE owner_type = ? AND owner_id = ?",
+        (owner_type, owner_id),
+    ).fetchone()[0]
+
+
+def _migrate_employees(conn):
+    """Older databases: add role / salary / opening balance columns to site_supervisors."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(site_supervisors)").fetchall()}
+    if "role" not in cols:
+        conn.execute("ALTER TABLE site_supervisors ADD COLUMN role TEXT NOT NULL DEFAULT 'Site Supervisor'")
+    if "monthly_salary" not in cols:
+        conn.execute("ALTER TABLE site_supervisors ADD COLUMN monthly_salary REAL NOT NULL DEFAULT 0")
+    if "opening_balance" not in cols:
+        conn.execute("ALTER TABLE site_supervisors ADD COLUMN opening_balance REAL NOT NULL DEFAULT 0")
+
+
+def _migrate_attachments(conn):
+    """Older databases had CHECK(owner_type IN ('BILL','TXN')). Rebuild the table without it."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attachments'"
+    ).fetchone()
+    if row and row["sql"] and "CHECK" in row["sql"].upper():
+        conn.executescript(
+            """
+            ALTER TABLE attachments RENAME TO attachments_old;
+            CREATE TABLE attachments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_type TEXT NOT NULL,
+                owner_id INTEGER NOT NULL,
+                file_name TEXT NOT NULL,
+                original_name TEXT,
+                added_at TEXT NOT NULL
+            );
+            INSERT INTO attachments (id, owner_type, owner_id, file_name, original_name, added_at)
+                SELECT id, owner_type, owner_id, file_name, original_name, added_at FROM attachments_old;
+            DROP TABLE attachments_old;
+            CREATE INDEX IF NOT EXISTS idx_attach_owner ON attachments(owner_type, owner_id);
+            """
+        )
+
+
 def delete_attachment_file(file_name: str):
     try:
         (ATTACH_DIR / file_name).unlink(missing_ok=True)
@@ -144,7 +187,10 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT UNIQUE NOT NULL,
                 site_name TEXT,
-                phone TEXT
+                phone TEXT,
+                role TEXT NOT NULL DEFAULT 'Site Supervisor',
+                monthly_salary REAL NOT NULL DEFAULT 0,
+                opening_balance REAL NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS site_petty_cash (
@@ -176,9 +222,22 @@ def init_db():
                 FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE SET NULL
             );
 
+            CREATE TABLE IF NOT EXISTS employee_txns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bs_date TEXT NOT NULL,
+                employee_id INTEGER NOT NULL,
+                txn_type TEXT NOT NULL,  -- SALARY_EARNED, SALARY_PAID, ADVANCE_PAID, DEDUCTION
+                account_id INTEGER,
+                reference_no TEXT,
+                description TEXT,
+                amount REAL NOT NULL,
+                FOREIGN KEY (employee_id) REFERENCES site_supervisors(id) ON DELETE CASCADE,
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE SET NULL
+            );
+
             CREATE TABLE IF NOT EXISTS attachments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner_type TEXT NOT NULL CHECK(owner_type IN ('BILL', 'TXN')),
+                owner_type TEXT NOT NULL,  -- BILL, TXN, CASH, PETTY, MISTRI
                 owner_id INTEGER NOT NULL,
                 file_name TEXT NOT NULL,
                 original_name TEXT,
@@ -196,6 +255,9 @@ def init_db():
             );
             """
         )
+
+        _migrate_employees(conn)
+        _migrate_attachments(conn)
 
         # Seed default Office Cash & Bank accounts if empty
         count = conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
