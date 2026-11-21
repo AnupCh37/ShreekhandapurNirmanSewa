@@ -1,10 +1,11 @@
 import shutil
 import sys
+
 from pathlib import Path
 import nepali_datetime
 import openpyxl
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QColor, QFont
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QAction, QColor, QFont, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -19,10 +20,13 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -34,11 +38,126 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from database import DB_PATH, get_connection, init_db, log_audit
+from database import (
+    ATTACH_DIR,
+    DB_PATH,
+    get_connection,
+    init_db,
+    log_audit,
+    save_attachment,
+    get_attachments,
+    delete_attachment_file,
+    delete_attachments,
+)
+
+IMG_FILTER = "Images / PDF (*.png *.jpg *.jpeg *.bmp *.webp *.pdf)"
 
 
 def today_bs() -> str:
     return nepali_datetime.date.today().strftime("%Y-%m-%d")
+
+
+# ======================================================================
+# ATTACHMENT VIEWER DIALOG (bill images / bank statement images)
+# ======================================================================
+class AttachmentDialog(QDialog):
+    def __init__(self, parent, owner_type: str, owner_id: int, title: str):
+        super().__init__(parent)
+        self.owner_type = owner_type
+        self.owner_id = owner_id
+        self.setWindowTitle(title)
+        self.resize(820, 580)
+
+        root = QVBoxLayout(self)
+        body = QHBoxLayout()
+        self.file_list = QListWidget()
+        self.file_list.setMaximumWidth(240)
+        self.file_list.currentRowChanged.connect(self._show_preview)
+        self.file_list.itemDoubleClicked.connect(lambda _i: self._open_external())
+        self.preview = QLabel("No attachment yet.")
+        self.preview.setAlignment(Qt.AlignCenter)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.preview)
+        body.addWidget(self.file_list, 1)
+        body.addWidget(scroll, 3)
+        root.addLayout(body)
+
+        btns = QHBoxLayout()
+        add_btn = QPushButton("Add Image / PDF")
+        add_btn.clicked.connect(self._add)
+        open_btn = QPushButton("Open Full Size")
+        open_btn.clicked.connect(self._open_external)
+        rm_btn = QPushButton("Remove Selected")
+        rm_btn.clicked.connect(self._remove)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        for b in (add_btn, open_btn, rm_btn):
+            btns.addWidget(b)
+        btns.addStretch()
+        btns.addWidget(close_btn)
+        root.addLayout(btns)
+        self._reload()
+
+    def _table_name(self):
+        return "purchase_bills" if self.owner_type == "BILL" else "party_transactions"
+
+    def _reload(self):
+        self.file_list.clear()
+        with get_connection() as conn:
+            rows = get_attachments(conn, self.owner_type, self.owner_id)
+        for r in rows:
+            it = QListWidgetItem(r["original_name"] or r["file_name"])
+            it.setData(Qt.UserRole, r["id"])
+            it.setData(Qt.UserRole + 1, r["file_name"])
+            self.file_list.addItem(it)
+        if rows:
+            self.file_list.setCurrentRow(0)
+        else:
+            self.preview.setPixmap(QPixmap())
+            self.preview.setText("No attachment yet.")
+
+    def _current_path(self):
+        it = self.file_list.currentItem()
+        return (ATTACH_DIR / it.data(Qt.UserRole + 1)) if it else None
+
+    def _show_preview(self, row: int):
+        path = self._current_path()
+        if row < 0 or not path:
+            return
+        pix = QPixmap(str(path))
+        if pix.isNull():
+            self.preview.setPixmap(QPixmap())
+            self.preview.setText("Preview not available (e.g. PDF).\nDouble-click to open.")
+        else:
+            self.preview.setPixmap(pix.scaledToWidth(min(pix.width(), 520), Qt.SmoothTransformation))
+
+    def _open_external(self):
+        path = self._current_path()
+        if path and path.exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def _add(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Select Image(s)", "", IMG_FILTER)
+        if not files:
+            return
+        with get_connection() as conn:
+            for f in files:
+                save_attachment(conn, self.owner_type, self.owner_id, f)
+            log_audit(conn, "ATTACH", self._table_name(), self.owner_id, f"Attached {len(files)} file(s)")
+        self._reload()
+
+    def _remove(self):
+        it = self.file_list.currentItem()
+        if not it:
+            return
+        if QMessageBox.question(self, "Remove", f"Remove '{it.text()}'?") != QMessageBox.Yes:
+            return
+        with get_connection() as conn:
+            conn.execute("DELETE FROM attachments WHERE id = ?", (it.data(Qt.UserRole),))
+            log_audit(conn, "DETACH", self._table_name(), self.owner_id, f"Removed {it.text()}")
+        delete_attachment_file(it.data(Qt.UserRole + 1))
+        self._reload()
 
 
 class ConstructionLedgerProApp(QMainWindow):
@@ -48,6 +167,11 @@ class ConstructionLedgerProApp(QMainWindow):
             "Construction Office Internal Ledger, Site Petty Cash & Mistri ERP (Internal Use Only)"
         )
         self.resize(1340, 820)
+
+        # Files picked on the forms, saved when the bill / payment is saved
+        self.pending_bill_files = []
+        self.pending_pay_files = []
+        self.pending_paynow_files = []
 
         central = QWidget()
         root_layout = QVBoxLayout(central)
@@ -61,7 +185,7 @@ class ConstructionLedgerProApp(QMainWindow):
         top_bar.addWidget(self.office_name_input)
         top_bar.addStretch()
 
-        backup_btn = QPushButton("One-Click Daily Backup (.db)")
+        backup_btn = QPushButton("One-Click Daily Backup (.db + images)")
         backup_btn.setStyleSheet("background-color: #0D6EFD; color: white; font-weight: bold; padding: 6px 14px;")
         backup_btn.clicked.connect(self.backup_database)
         top_bar.addWidget(backup_btn)
@@ -79,6 +203,19 @@ class ConstructionLedgerProApp(QMainWindow):
         self.refresh_all()
 
     # ==================================================================
+    # ATTACHMENT HELPERS
+    # ==================================================================
+    def _open_attachments(self, owner_type: str, owner_id: int, title: str):
+        AttachmentDialog(self, owner_type, owner_id, title).exec()
+        self.refresh_all()
+
+    def _pick_files(self, target: list, label: QLabel, title: str):
+        files, _ = QFileDialog.getOpenFileNames(self, title, "", IMG_FILTER)
+        if files:
+            target.extend(files)
+            label.setText(f"📎 {len(target)} file(s) attached")
+
+    # ==================================================================
     # ONE-CLICK BACKUP
     # ==================================================================
     def backup_database(self):
@@ -90,7 +227,13 @@ class ConstructionLedgerProApp(QMainWindow):
             return
         try:
             shutil.copy2(DB_PATH, Path(dest_path))
-            QMessageBox.information(self, "Backup Successful", f"Database safely backed up to:\n{dest_path}")
+            msg = f"Database safely backed up to:\n{dest_path}"
+            if ATTACH_DIR.exists() and any(ATTACH_DIR.iterdir()):
+                att_dest = Path(dest_path).with_suffix("")
+                att_dest = att_dest.parent / (att_dest.name + "_attachments")
+                shutil.copytree(ATTACH_DIR, att_dest, dirs_exist_ok=True)
+                msg += f"\n\nImages / statements copied to:\n{att_dest}"
+            QMessageBox.information(self, "Backup Successful", msg)
         except Exception as exc:
             QMessageBox.critical(self, "Backup Failed", str(exc))
 
@@ -172,15 +315,45 @@ class ConstructionLedgerProApp(QMainWindow):
         self.pur_paid_now = QDoubleSpinBox()
         self.pur_paid_now.setRange(0, 500_000_000)
         self.pur_paid_now.setPrefix("Paid Now NPR ")
+        self.pur_paid_now.setToolTip("Leave 0 if this is only a bill and nothing was paid yet")
         self.pur_account = QComboBox()
+        self.pur_account.setEnabled(False)
+        self.pur_account_lbl = QLabel("Paid From:")
+        self.pur_account_lbl.setEnabled(False)
+        self.pur_paid_now.valueChanged.connect(
+            lambda v: (self.pur_account.setEnabled(v > 0), self.pur_account_lbl.setEnabled(v > 0))
+        )
         save_bill_btn = QPushButton("Save Purchase Bill")
         save_bill_btn.setStyleSheet("font-weight: bold;")
         save_bill_btn.clicked.connect(self.save_purchase_bill)
         imm_row.addWidget(self.pur_paid_now)
-        imm_row.addWidget(QLabel("From:"))
+        imm_row.addWidget(self.pur_account_lbl)
         imm_row.addWidget(self.pur_account)
         imm_row.addWidget(save_bill_btn)
         pur_v.addLayout(imm_row)
+
+        # Attach bill image(s) + bank slip for the "Paid Now" amount
+        att_row = QHBoxLayout()
+        attach_bill_btn = QPushButton("📎 Attach Bill Image")
+        self.bill_attach_lbl = QLabel("No image attached")
+        attach_bill_btn.clicked.connect(
+            lambda: self._pick_files(self.pending_bill_files, self.bill_attach_lbl, "Select Bill Image(s)")
+        )
+        self.attach_slip_btn = QPushButton("📎 Attach Bank Slip (for Paid Now)")
+        self.slip_attach_lbl = QLabel("No slip attached")
+        self.attach_slip_btn.setEnabled(False)
+        self.attach_slip_btn.clicked.connect(
+            lambda: self._pick_files(
+                self.pending_paynow_files, self.slip_attach_lbl, "Select Bank Statement / Slip Image(s)"
+            )
+        )
+        self.pur_paid_now.valueChanged.connect(lambda v: self.attach_slip_btn.setEnabled(v > 0))
+        att_row.addWidget(attach_bill_btn)
+        att_row.addWidget(self.bill_attach_lbl)
+        att_row.addWidget(self.attach_slip_btn)
+        att_row.addWidget(self.slip_attach_lbl)
+        att_row.addStretch()
+        pur_v.addLayout(att_row)
 
         # Right: Payment / Receipt with FIFO or Specific Bill Allocation
         pay_box = QGroupBox("B. Record Payment Made / Money Received (Bill-by-Bill)")
@@ -226,6 +399,22 @@ class ConstructionLedgerProApp(QMainWindow):
         pay_f.addRow("Cash / Bank Account:", self.pay_account)
         pay_f.addRow("Cheque / Ref No.:", self.pay_ref)
         pay_f.addRow("Remarks:", self.pay_note)
+
+        # Attach bank statement / voucher image(s)
+        pay_att = QWidget()
+        pay_att_l = QHBoxLayout(pay_att)
+        pay_att_l.setContentsMargins(0, 0, 0, 0)
+        attach_pay_btn = QPushButton("📎 Attach")
+        self.pay_attach_lbl = QLabel("No image attached")
+        attach_pay_btn.clicked.connect(
+            lambda: self._pick_files(
+                self.pending_pay_files, self.pay_attach_lbl, "Select Bank Statement / Voucher Image(s)"
+            )
+        )
+        pay_att_l.addWidget(attach_pay_btn)
+        pay_att_l.addWidget(self.pay_attach_lbl)
+        pay_f.addRow("Bank Statement / Voucher:", pay_att)
+
         pay_f.addRow("", save_pay_btn)
 
         split.addWidget(pur_box, 3)
@@ -234,9 +423,11 @@ class ConstructionLedgerProApp(QMainWindow):
 
         # Bottom Table: Bill-by-Bill Status (Right-click for View Items / Edit / Delete)
         layout.addWidget(
-            QLabel("Purchase Bills Tracker (Right-click any bill to View Items, Edit, or Delete):")
+            QLabel(
+                "Purchase Bills Tracker (Double-click to view bill images. Right-click any bill to View Items, Edit, or Delete):"
+            )
         )
-        self.bills_table = QTableWidget(0, 8)
+        self.bills_table = QTableWidget(0, 9)
         self.bills_table.setHorizontalHeaderLabels(
             [
                 "Bill ID",
@@ -247,11 +438,19 @@ class ConstructionLedgerProApp(QMainWindow):
                 "Total Bill",
                 "Paid (Allocated)",
                 "Left on This Bill",
+                "Image",
             ]
         )
         self.bills_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.bills_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.bills_table.customContextMenuRequested.connect(self._bills_context_menu)
+        self.bills_table.cellDoubleClicked.connect(
+            lambda r, _c: self._open_attachments(
+                "BILL",
+                int(self.bills_table.item(r, 0).text()),
+                f"Bill #{self.bills_table.item(r, 0).text()} Images",
+            )
+        )
         layout.addWidget(self.bills_table)
         return widget
 
@@ -350,6 +549,8 @@ class ConstructionLedgerProApp(QMainWindow):
                 (bs_dt, party_id, bill_no, total_bill, remarks),
             )
             bill_id = cur.lastrowid
+            for f in self.pending_bill_files:
+                save_attachment(conn, "BILL", bill_id, f)
             for it in items:
                 conn.execute(
                     "INSERT INTO purchase_items (bill_id, item_name, qty, unit, rate, amount) VALUES (?, ?, ?, ?, ?, ?)",
@@ -366,6 +567,8 @@ class ConstructionLedgerProApp(QMainWindow):
                     (bs_dt, party_id, account_id, bill_no, paid_now, f"Paid at purchase (Bill {bill_no})"),
                 )
                 txn_id = t_cur.lastrowid
+                for f in self.pending_paynow_files:
+                    save_attachment(conn, "TXN", txn_id, f)
                 alloc = min(paid_now, total_bill)
                 conn.execute(
                     "INSERT INTO payment_allocations (txn_id, bill_id, allocated_amount) VALUES (?, ?, ?)",
@@ -381,6 +584,10 @@ class ConstructionLedgerProApp(QMainWindow):
                     )
 
         self.pur_bill_no.clear()
+        self.pending_bill_files = []
+        self.bill_attach_lbl.setText("No image attached")
+        self.pending_paynow_files = []
+        self.slip_attach_lbl.setText("No slip attached")
         self.pur_remarks.clear()
         self.pur_paid_now.setValue(0)
         self.items_entry_table.setRowCount(0)
@@ -445,6 +652,8 @@ class ConstructionLedgerProApp(QMainWindow):
                 (bs_dt, party_id, txn_type, account_id, ref, amt, note),
             )
             txn_id = cur.lastrowid
+            for f in self.pending_pay_files:
+                save_attachment(conn, "TXN", txn_id, f)
 
             # Allocate payment to bills (FIFO or Manual)
             if is_payment:
@@ -496,6 +705,8 @@ class ConstructionLedgerProApp(QMainWindow):
         self.pay_amount.setValue(0)
         self.pay_ref.clear()
         self.pay_note.clear()
+        self.pending_pay_files = []
+        self.pay_attach_lbl.setText("No image attached")
         self.refresh_all()
 
     def _bills_context_menu(self, pos):
@@ -504,12 +715,15 @@ class ConstructionLedgerProApp(QMainWindow):
             return
         bill_id = int(self.bills_table.item(row, 0).text())
         menu = QMenu(self)
+        img_act = QAction("View / Attach Bill Image", self)
         view_act = QAction("View Line Items in This Bill", self)
         edit_act = QAction("Edit Bill Date / Bill No.", self)
         del_act = QAction("Delete Purchase Bill", self)
+        img_act.triggered.connect(lambda: self._open_attachments("BILL", bill_id, f"Bill #{bill_id} Images"))
         view_act.triggered.connect(lambda: self._view_bill_items(bill_id))
         edit_act.triggered.connect(lambda: self._edit_bill(bill_id))
         del_act.triggered.connect(lambda: self._delete_bill(bill_id))
+        menu.addAction(img_act)
         menu.addAction(view_act)
         menu.addAction(edit_act)
         menu.addAction(del_act)
@@ -552,10 +766,11 @@ class ConstructionLedgerProApp(QMainWindow):
 
     def _delete_bill(self, bill_id: int):
         reply = QMessageBox.question(
-            self, "Confirm Delete", f"Delete Purchase Bill #{bill_id} and recalculate party balances?"
+            self, "Confirm Delete", f"Delete Purchase Bill #{bill_id} (and its images) and recalculate party balances?"
         )
         if reply == QMessageBox.Yes:
             with get_connection() as conn:
+                delete_attachments(conn, "BILL", bill_id)
                 conn.execute("DELETE FROM purchase_bills WHERE id = ?", (bill_id,))
                 log_audit(conn, "DELETE", "purchase_bills", bill_id, f"Deleted Purchase Bill #{bill_id}")
             self.refresh_all()
@@ -738,12 +953,7 @@ class ConstructionLedgerProApp(QMainWindow):
                 conn.execute("UPDATE parties SET opening_balance = opening_balance + ? WHERE id = ?", (src_open, target_id))
                 conn.execute("DELETE FROM parties WHERE id = ?", (source_id,))
                 log_audit(conn, "MERGE", "parties", target_id, f"Merged '{source_name}' into '{target_name}'")
-            self.refresh_all() 
-    def _on_party_summary_clicked(self, row: int, _col: int):
-        name = self.parties_summary_table.item(row, 0).text()
-        idx = self.ledger_party_combo.findText(name)
-        if idx >= 0:
-            self.ledger_party_combo.setCurrentIndex(idx)
+            self.refresh_all()
 
     def _compute_party_statement(self, party_id: int, dt_from: str = "", dt_to: str = "", query: str = ""):
         with get_connection() as conn:
@@ -902,16 +1112,24 @@ class ConstructionLedgerProApp(QMainWindow):
         if row < 0:
             return
         ref_id = self.statement_table.item(row, 0).text()
-        if not ref_id.startswith("TXN-"):
-            return
-        txn_id = int(ref_id.split("-")[1])
         menu = QMenu(self)
-        edit_act = QAction("Edit Payment / Receipt", self)
-        del_act = QAction("Delete Payment / Receipt", self)
-        edit_act.triggered.connect(lambda: self._edit_txn(txn_id))
-        del_act.triggered.connect(lambda: self._delete_txn(txn_id))
-        menu.addAction(edit_act)
-        menu.addAction(del_act)
+        if ref_id.startswith("TXN-"):
+            txn_id = int(ref_id.split("-")[1])
+            img_act = QAction("View / Attach Bank Statement Image", self)
+            edit_act = QAction("Edit Payment / Receipt", self)
+            del_act = QAction("Delete Payment / Receipt", self)
+            img_act.triggered.connect(lambda: self._open_attachments("TXN", txn_id, f"Payment #{txn_id} Bank Statement"))
+            edit_act.triggered.connect(lambda: self._edit_txn(txn_id))
+            del_act.triggered.connect(lambda: self._delete_txn(txn_id))
+            for a in (img_act, edit_act, del_act):
+                menu.addAction(a)
+        elif ref_id.startswith("BILL-"):
+            bill_id = int(ref_id.split("-")[1])
+            img_act = QAction("View / Attach Bill Image", self)
+            img_act.triggered.connect(lambda: self._open_attachments("BILL", bill_id, f"Bill #{bill_id} Images"))
+            menu.addAction(img_act)
+        else:
+            return
         menu.exec(self.statement_table.viewport().mapToGlobal(pos))
 
     def _edit_txn(self, txn_id: int):
@@ -948,8 +1166,9 @@ class ConstructionLedgerProApp(QMainWindow):
             self.refresh_all()
 
     def _delete_txn(self, txn_id: int):
-        if QMessageBox.question(self, "Delete Entry", f"Delete Transaction #{txn_id}?") == QMessageBox.Yes:
+        if QMessageBox.question(self, "Delete Entry", f"Delete Transaction #{txn_id} (and its images)?") == QMessageBox.Yes:
             with get_connection() as conn:
+                delete_attachments(conn, "TXN", txn_id)
                 conn.execute("DELETE FROM party_transactions WHERE id = ?", (txn_id,))
                 conn.execute("DELETE FROM cash_bank_txns WHERE category = 'Party Ledger' AND reference_id = ?", (txn_id,))
                 log_audit(conn, "DELETE", "party_transactions", txn_id, f"Deleted Txn #{txn_id}")
@@ -1391,6 +1610,9 @@ class ConstructionLedgerProApp(QMainWindow):
                 ).fetchall()
                 summary = ", ".join([f"{i['item_name']} ({i['qty']}{i['unit']})" for i in it_rows])
                 due = round(float(b["total_amount"]) - float(b["paid_amt"]), 2)
+                n_img = conn.execute(
+                    "SELECT COUNT(*) FROM attachments WHERE owner_type = 'BILL' AND owner_id = ?", (b["id"],)
+                ).fetchone()[0]
                 vals = [
                     str(b["id"]),
                     b["bs_date"],
@@ -1400,6 +1622,7 @@ class ConstructionLedgerProApp(QMainWindow):
                     f"{b['total_amount']:,.2f}",
                     f"{b['paid_amt']:,.2f}",
                     f"{due:,.2f}",
+                    f"📎 {n_img}" if n_img else "-",
                 ]
                 r = self.bills_table.rowCount()
                 self.bills_table.insertRow(r)

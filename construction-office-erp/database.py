@@ -1,3 +1,4 @@
+import shutil
 import sqlite3
 import sys
 from datetime import datetime
@@ -9,6 +10,9 @@ else:
     APP_DIR = Path(__file__).parent
 
 DB_PATH = APP_DIR / "construction_ledger_pro.db"
+ATTACH_DIR = APP_DIR / "attachments"
+ATTACH_DIR.mkdir(exist_ok=True)
+
 
 def get_connection():
     conn = sqlite3.connect(DB_PATH)
@@ -22,6 +26,42 @@ def log_audit(conn, action: str, table_name: str, record_id: int, details: str):
         "INSERT INTO audit_logs (timestamp, action, table_name, record_id, details) VALUES (?, ?, ?, ?, ?)",
         (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), action, table_name, record_id, details),
     )
+
+
+# ======================================================================
+# ATTACHMENT HELPERS (bill images / bank statement images)
+# ======================================================================
+def save_attachment(conn, owner_type: str, owner_id: int, src_path: str) -> str:
+    """owner_type: 'BILL' (purchase bill image) or 'TXN' (bank payment/receipt image)."""
+    src = Path(src_path)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    stored = f"{owner_type}_{owner_id}_{stamp}{src.suffix.lower()}"
+    shutil.copy2(src, ATTACH_DIR / stored)
+    conn.execute(
+        "INSERT INTO attachments (owner_type, owner_id, file_name, original_name, added_at) VALUES (?, ?, ?, ?, ?)",
+        (owner_type, owner_id, stored, src.name, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+    )
+    return stored
+
+
+def get_attachments(conn, owner_type: str, owner_id: int):
+    return conn.execute(
+        "SELECT * FROM attachments WHERE owner_type = ? AND owner_id = ? ORDER BY id",
+        (owner_type, owner_id),
+    ).fetchall()
+
+
+def delete_attachment_file(file_name: str):
+    try:
+        (ATTACH_DIR / file_name).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def delete_attachments(conn, owner_type: str, owner_id: int):
+    for r in get_attachments(conn, owner_type, owner_id):
+        delete_attachment_file(r["file_name"])
+    conn.execute("DELETE FROM attachments WHERE owner_type = ? AND owner_id = ?", (owner_type, owner_id))
 
 
 def init_db():
@@ -135,6 +175,16 @@ def init_db():
                 FOREIGN KEY (party_id) REFERENCES parties(id) ON DELETE CASCADE,
                 FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE SET NULL
             );
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_type TEXT NOT NULL CHECK(owner_type IN ('BILL', 'TXN')),
+                owner_id INTEGER NOT NULL,
+                file_name TEXT NOT NULL,
+                original_name TEXT,
+                added_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_attach_owner ON attachments(owner_type, owner_id);
 
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
