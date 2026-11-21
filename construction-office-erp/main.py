@@ -56,7 +56,7 @@ class ConstructionLedgerProApp(QMainWindow):
         # Top Bar: Office Name (for PDF Header) + One-Click Backup
         top_bar = QHBoxLayout()
         top_bar.addWidget(QLabel("Office Name (for PDF Header):"))
-        self.office_name_input = QLineEdit("Shree Ganesh Construction Pvt. Ltd. — Madhyapur Thimi")
+        self.office_name_input = QLineEdit("Shreekhandpur Nirman Sewa Pvt. Ltd.")
         self.office_name_input.setMinimumWidth(340)
         top_bar.addWidget(self.office_name_input)
         top_bar.addStretch()
@@ -1366,6 +1366,9 @@ class ConstructionLedgerProApp(QMainWindow):
                 acc_combo.clear()
                 for a in accounts:
                     acc_combo.addItem(f"{a['name']} ({a['account_type']})", a["id"])
+                idx = acc_combo.findText("Agricultural Development Bank Limited", Qt.MatchContains)
+                if idx >= 0:
+                    acc_combo.setCurrentIndex(idx)
 
             self.pc_sup.clear()
             for s in supervisors:
@@ -1406,7 +1409,7 @@ class ConstructionLedgerProApp(QMainWindow):
                         f = QFont()
                         f.setBold(True)
                         cell.setFont(f)
-                        cell.setForeground(QColor("#842029" if due > 0 else "#0F5132"))
+                        cell.setForeground(QColor("#FF6B6B" if due > 0 else "#51CF66"))
                     self.bills_table.setItem(r, c, cell)
 
             # Refresh Parties Summary Table (Tab 2)
@@ -1430,7 +1433,7 @@ class ConstructionLedgerProApp(QMainWindow):
                         f = QFont()
                         f.setBold(True)
                         cell.setFont(f)
-                        cell.setForeground(QColor("#842029" if bal > 0 else "#0F5132"))
+                        cell.setForeground(QColor("#FF6B6B" if bal > 0 else "#51CF66"))
                     self.parties_summary_table.setItem(r, c, cell)
 
             # Refresh Cash & Bank Balances (Tab 3)
