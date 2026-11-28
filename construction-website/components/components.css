@@ -1,0 +1,17 @@
+@reference "../app/globals.css";
+
+@layer components {
+    .main-header{
+             @apply w-full flex justify-between items-center px-6 py-2 ;
+    }
+    .header-logo {
+        @apply w-16 h-14 rounded-full gap-1 ;
+    }
+    .header-name{
+        @apply m-0 font-mono font-black text-[30px] pb-2 pt-3 text-green-300 leading-none;
+     }
+  
+    .nav-links {
+       @apply flex space-x-6 ;
+    }
+}
