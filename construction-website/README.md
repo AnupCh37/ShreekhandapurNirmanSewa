@@ -1,36 +1,74 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://github.com/vercel/next.js/tree/canary/packages/create-next-app).
+# Shreekhandapur Nirman Sewa Website
 
-## Getting Started
+A responsive company website for Shreekhandapur Nirman Sewa, built with Next.js and React.
 
-First, run the development server:
+## Features
+
+- Modern responsive pages for home, services, portfolio, about, and contact
+- Project portfolio with an interactive Nepal map
+- Optimized Next.js images and responsive layouts
+- Mobile navigation and accessible focus states
+- Project and contact information for the company
+
+## Tech stack
+
+- Next.js 16
+- React 19
+- Tailwind CSS 4
+- Leaflet and React Leaflet
+- ESLint 9
+
+## Getting started
+
+Use Node.js 20 or newer.
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000).
 
-You can start editing the page by modifying `app/page.js`. The page auto-updates as you edit the file.
+## Available scripts
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Command | Description |
+|---|---|
+| `npm run dev` | Start the development server |
+| `npm run build` | Generate a production build |
+| `npm run start` | Serve the production build |
+| `npm run lint` | Run the ESLint checks |
 
-## Learn More
+## Project structure
 
-To learn more about Next.js, take a look at the following resources:
+```text
+app/
+├── page.js          # Home page
+├── about/           # Company and leadership
+├── services/        # Construction services
+├── portfolio/       # Project locations and gallery
+├── contact/         # Contact details and inquiry form
+└── globals.css      # Global styles
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+components/
+├── MainHeader.js    # Desktop and mobile navigation
+└── PortfolioMap.jsx # Interactive Leaflet portfolio map
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+public/images/
+├── logo.png
+├── portfolio/
+├── services/
+└── team/
+```
 
-## Deploy on Vercel
+## Contact form
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+The current contact form is a client-side interface and does not send messages to a server. Connect `app/contact/page.js` to an API route or a form provider such as Formspree before production use.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Production build
+
+```bash
+npm run build
+npm run start
+```
+
+The build can be deployed to a Next.js-compatible host such as Vercel or your own Node.js server.
